@@ -1,0 +1,70 @@
+name: Aggiorna Diario di Corsa
+
+on:
+  schedule:
+    - cron: "17 4 * * *"   # ogni giorno alle 4:17 UTC (5:17 ora italiana d'inverno, 6:17 d'estate)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: diario
+  cancel-in-progress: false
+
+jobs:
+  aggiorna:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GARMIN_PERSONAL_API_KEY: ${{ secrets.GARMIN_PERSONAL_API_KEY }}
+      DIARIO_PASSWORD: ${{ secrets.DIARIO_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Controlla i segreti
+        run: |
+          [ -n "$GARMIN_PERSONAL_API_KEY" ] || { echo "Manca il segreto GARMIN_PERSONAL_API_KEY"; exit 1; }
+          [ -n "$DIARIO_PASSWORD" ] || { echo "Manca il segreto DIARIO_PASSWORD"; exit 1; }
+          echo "Segreti presenti"
+
+      - name: Recupera i dati gia' scaricati (cifrati)
+        run: |
+          mkdir -p data
+          if git fetch --depth 1 origin pagina 2>/dev/null && git show FETCH_HEAD:dati.tar.gz.enc > /tmp/dati.enc 2>/dev/null; then
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:DIARIO_PASSWORD -in /tmp/dati.enc | tar xz -C data
+            echo "Dati precedenti recuperati"
+          else
+            echo "Primo avvio: scarico tutto lo storico"
+          fi
+
+      - name: Scarica i dati nuovi da Garmin
+        run: |
+          if [ -f data/state.json ]; then python pull.py; else python pull.py --all; fi
+
+      - name: Genera il diario
+        run: python build.py
+
+      - name: Controllo di sicurezza
+        run: |
+          if grep -qF "$GARMIN_PERSONAL_API_KEY" data/artifact.html; then echo "La pagina contiene la chiave: mi fermo"; exit 1; fi
+          echo "OK"
+
+      - name: Cifra e salva pagina e dati
+        run: |
+          mkdir -p out
+          gzip -9 -c data/artifact.html \
+            | openssl enc -e -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:DIARIO_PASSWORD -out out/pagina.html.gz.enc
+          tar czf - -C data --exclude=token.json --exclude=artifact.html . \
+            | openssl enc -e -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:DIARIO_PASSWORD -out out/dati.tar.gz.enc
+          date -u +"%Y-%m-%d %H:%M UTC" > out/aggiornato.txt
+          cd out
+          git init -q -b pagina
+          git add .
+          git -c user.name="diario-bot" -c user.email="diario-bot@users.noreply.github.com" commit -q -m "Diario $(date -u +%F)"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" pagina
+          echo "Pagina cifrata pubblicata sul ramo 'pagina'"
